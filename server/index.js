@@ -124,6 +124,7 @@ function publicUser(row) {
     tipos_pago: row.tipos_pago || [],
     transporte_default: row.transporte_default || '',
     pago_combustible_default: row.pago_combustible_default || '',
+    ve_todos_paises: Boolean(row.ve_todos_paises),
   };
 }
 
@@ -210,6 +211,34 @@ async function migrate() {
   await pool.query(`
     ALTER TABLE users ADD COLUMN IF NOT EXISTS pais TEXT NOT NULL DEFAULT ''
   `);
+  await pool.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS ve_todos_paises BOOLEAN NOT NULL DEFAULT FALSE
+  `);
+  await pool.query(`
+    ALTER TABLE app_state ADD COLUMN IF NOT EXISTS reintegros JSONB NOT NULL DEFAULT '[]'::jsonb
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS evidencias (
+      id TEXT PRIMARY KEY,
+      salida_id TEXT NOT NULL,
+      vendedor_id TEXT NOT NULL,
+      mime TEXT NOT NULL DEFAULT 'image/jpeg',
+      data BYTEA NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_evidencias_salida ON evidencias(salida_id)
+  `);
+  // Méndez ve SV y GT. El jefe de El Salvador (hoy Abrego, mañana otro correo) solo ve su país.
+  await pool.query(`
+    UPDATE users SET ve_todos_paises = TRUE
+    WHERE rol = 'jefe' AND (
+      lower(correo) = 'emendez@red.com.sv'
+      OR lower(usuario) = 'emendez@red.com.sv'
+      OR lower(translate(nombre, 'áéíóúÁÉÍÓÚ', 'aeiouAEIOU')) LIKE '%mendez%'
+    )
+  `);
 
   await pool.query(`
     UPDATE users
@@ -287,23 +316,16 @@ async function getAppPayload(sessionUser = null, full = false) {
   let notifications = s.notifications || [];
   let salidas = s.salidas || [];
   let citas = s.citas || [];
+  let reintegros = s.reintegros || [];
   let visibleUsers = users;
   let webhookUrl = s.webhook_url || DEFAULT_WEBHOOK_URL;
 
   if (!full && sessionUser && sessionUser.rol !== 'admin') {
     const me = users.find((u) => u.id === sessionUser.id);
-    const teamIds = new Set(
-      users
-        .filter(
-          (u) =>
-            me?.correo &&
-            String(u.correo_jefe || '').toLowerCase() === String(me.correo).toLowerCase()
-        )
-        .map((u) => u.id)
-    );
-    teamIds.add(sessionUser.id);
     const isJefe = Boolean(me?.es_jefe) || me?.rol === 'jefe';
     const isSac = me?.rol === 'sac';
+    const teamIds = teamIdsOf(me, users);
+    teamIds.add(sessionUser.id);
     const paisMe = String(me?.pais || '').trim().toUpperCase();
     if (isSac) {
       // SAC ve toda la cartera del país (sin cartera asignada).
@@ -321,6 +343,9 @@ async function getAppPayload(sessionUser = null, full = false) {
     contactChanges = contactChanges.filter((x) => teamIds.has(x.vendedorId));
     notifications = notifications.filter((n) => n.userId === sessionUser.id);
     salidas = salidas.filter((x) => (isJefe ? teamIds.has(x.vendedorId) : x.vendedorId === sessionUser.id));
+    reintegros = reintegros.filter((r) =>
+      isJefe ? teamIds.has(r.vendedorId) : r.vendedorId === sessionUser.id
+    );
     citas = citas.filter(
       (c) =>
         c.vendedorId === sessionUser.id ||
@@ -342,6 +367,7 @@ async function getAppPayload(sessionUser = null, full = false) {
     notifications,
     salidas,
     citas,
+    reintegros,
     export_api_key: sessionUser?.rol === 'admin' ? s.export_api_key || '' : '',
     users: visibleUsers,
     session: sessionUser
@@ -553,17 +579,71 @@ function mergeAdminPreserveById(current, submitted) {
 }
 
 /** Vendedor: salidas propias (crear / marcar visitada), no toca ajenas. */
-function mergeSellerSalidas(currentSalidas, submitted, userId) {
+function sinFoto(item) {
+  if (!item || typeof item !== 'object') return item;
+  const { evidenciaData, ...rest } = item;
+  return rest;
+}
+
+function mergeSellerSalidas(currentSalidas, submitted, user, allUsers) {
   if (!Array.isArray(submitted)) return currentSalidas || [];
+  const userId = user?.id;
+  const isBoss = user?.rol === 'jefe';
+  const team = teamIdsOf(user, allUsers);
   const byId = new Map((currentSalidas || []).map((x) => [x.id, x]));
-  for (const item of submitted) {
-    if (!item?.id) continue;
+  for (const raw of submitted) {
+    if (!raw?.id) continue;
+    const item = sinFoto(raw);
     const existing = byId.get(item.id);
-    if (existing) {
-      if (existing.vendedorId === userId) byId.set(item.id, { ...existing, ...item, vendedorId: userId });
-    } else if (item.vendedorId === userId) {
-      byId.set(item.id, item);
+    if (!existing) {
+      if (item.vendedorId === userId && item.estado !== 'visitada' && item.estado !== 'anulada') {
+        byId.set(item.id, { ...item, estado: 'pendiente', vendedorId: userId });
+      }
+      continue;
     }
+    const owns = existing.vendedorId === userId;
+    const bossOf = isBoss && team.has(existing.vendedorId);
+    if (!owns && !bossOf) continue;
+    if (existing.estado === 'visitada' || existing.estado === 'anulada') {
+      if (existing.estado === 'visitada' && owns && !existing.evidenciaId && item.evidenciaId) {
+        byId.set(item.id, { ...existing, evidenciaId: item.evidenciaId, tiene_evidencia: true });
+      }
+      continue;
+    }
+    if (item.estado === 'anulada') {
+      byId.set(item.id, {
+        ...existing,
+        estado: 'anulada',
+        anuladaAt: item.anuladaAt || new Date().toISOString(),
+        anuladaPorId: item.anuladaPorId || userId,
+        anuladaPorNombre: item.anuladaPorNombre || '',
+        motivo_anulacion: String(item.motivo_anulacion || '').slice(0, 300),
+      });
+      continue;
+    }
+    if (item.estado === 'visitada' && owns) {
+      byId.set(item.id, {
+        ...existing,
+        ...item,
+        estado: 'visitada',
+        vendedorId: existing.vendedorId,
+        evidenciaId: item.evidenciaId || existing.evidenciaId || '',
+      });
+      continue;
+    }
+    if (item.estado === 'pendiente' || !item.estado) {
+      byId.set(item.id, { ...existing, ...item, estado: 'pendiente', vendedorId: existing.vendedorId });
+    }
+  }
+  return [...byId.values()];
+}
+
+function mergeReintegros(current, submitted, user) {
+  if (!Array.isArray(submitted)) return current || [];
+  const byId = new Map((current || []).filter((x) => x?.id).map((x) => [x.id, x]));
+  for (const item of submitted) {
+    if (!item?.id || byId.has(item.id)) continue;
+    if (user?.rol === 'admin' || item.vendedorId === user?.id) byId.set(item.id, item);
   }
   return [...byId.values()];
 }
@@ -609,9 +689,15 @@ function mergeSellerNotifications(currentNotes, submitted, userId, teamIds = new
 function teamIdsOf(user, allUsers) {
   const correo = String(user?.correo || '').trim().toLowerCase();
   if (!correo) return new Set();
+  const pais = String(user?.pais || '').trim().toUpperCase();
   return new Set(
     (allUsers || [])
       .filter((u) => String(u.correo_jefe || '').trim().toLowerCase() === correo)
+      .filter((u) => {
+        if (user?.ve_todos_paises) return true;
+        if (!pais) return true;
+        return String(u.pais || '').trim().toUpperCase() === pais;
+      })
       .map((u) => u.id)
   );
 }
@@ -817,8 +903,9 @@ app.put('/api/state', requireAuth, async (req, res) => {
               teamIdsOf(current.session || req.user, current.users)
             ),
         salidas: isAdmin
-          ? mergeAdminPreserveById(current.salidas, body.salidas)
-          : mergeSellerSalidas(current.salidas, body.salidas, req.user.id),
+          ? mergeAdminPreserveById(current.salidas, (body.salidas || []).map(sinFoto))
+          : mergeSellerSalidas(current.salidas, body.salidas, current.session || req.user, current.users),
+        reintegros: mergeReintegros(current.reintegros, body.reintegros, current.session || req.user),
         citas: isAdmin
           ? mergeAdminPreserveById(current.citas, body.citas)
           : mergeCitas(current.citas, body.citas, current.session || req.user, current.users),
@@ -838,6 +925,7 @@ app.put('/api/state', requireAuth, async (req, res) => {
           contact_changes = $10::jsonb,
           citas = $11::jsonb,
           export_api_key = $12,
+          reintegros = $13::jsonb,
           updated_at = NOW()
          WHERE id = 1`,
         [
@@ -853,6 +941,7 @@ app.put('/api/state', requireAuth, async (req, res) => {
           JSON.stringify(next.contactChanges || []),
           JSON.stringify(next.citas || []),
           next.export_api_key || '',
+          JSON.stringify(next.reintegros || []),
         ]
       );
     } finally {
@@ -872,8 +961,8 @@ app.put('/api/state', requireAuth, async (req, res) => {
             `INSERT INTO users (
               id, usuario, password_hash, nombre, cargo, sucursal, correo, correo_jefe, rol,
               combustible_activo, activo, tipos_salida, tipos_visita, tipos_transporte, tipos_pago,
-              transporte_default, pago_combustible_default, pais
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18)`,
+              transporte_default, pago_combustible_default, pais, ve_todos_paises
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18,$19)`,
             [
               u.id,
               u.usuario,
@@ -899,6 +988,7 @@ app.put('/api/state', requireAuth, async (req, res) => {
               String(u.transporte_default || '').trim(),
               String(u.pago_combustible_default || '').trim(),
               pais,
+              Boolean(u.ve_todos_paises),
             ]
           );
         } else {
@@ -924,8 +1014,9 @@ app.put('/api/state', requireAuth, async (req, res) => {
             JSON.stringify(u.tipos_pago || []),
             String(u.transporte_default || '').trim(),
             String(u.pago_combustible_default || '').trim(),
-            pais,
-          ];
+              pais,
+              Boolean(u.ve_todos_paises),
+            ];
           if (password) {
             const hash = await bcrypt.hash(password, 10);
             await pool.query(
@@ -933,9 +1024,9 @@ app.put('/api/state', requireAuth, async (req, res) => {
                 usuario=$1, nombre=$2, cargo=$3, sucursal=$4, correo=$5, correo_jefe=$6, rol=$7,
                 combustible_activo=$8, activo=$9,
                 tipos_salida=$10::jsonb, tipos_visita=$11::jsonb, tipos_transporte=$12::jsonb, tipos_pago=$13::jsonb,
-                transporte_default=$14, pago_combustible_default=$15, pais=$16,
-                password_hash=$17, updated_at=NOW()
-               WHERE id=$18`,
+                transporte_default=$14, pago_combustible_default=$15, pais=$16, ve_todos_paises=$17,
+                password_hash=$18, updated_at=NOW()
+               WHERE id=$19`,
               [...baseParams, hash, u.id]
             );
           } else {
@@ -944,9 +1035,9 @@ app.put('/api/state', requireAuth, async (req, res) => {
                 usuario=$1, nombre=$2, cargo=$3, sucursal=$4, correo=$5, correo_jefe=$6, rol=$7,
                 combustible_activo=$8, activo=$9,
                 tipos_salida=$10::jsonb, tipos_visita=$11::jsonb, tipos_transporte=$12::jsonb, tipos_pago=$13::jsonb,
-                transporte_default=$14, pago_combustible_default=$15, pais=$16,
+                transporte_default=$14, pago_combustible_default=$15, pais=$16, ve_todos_paises=$17,
                 updated_at=NOW()
-               WHERE id=$17`,
+               WHERE id=$18`,
               [...baseParams, u.id]
             );
           }
@@ -1051,6 +1142,66 @@ app.get('/api/export/resumen', requireExportKey, async (_req, res) => {
 });
 
 const distPath = path.join(__dirname, '..', 'dist');
+function parseImageDataUrl(image) {
+  const match = String(image || '').match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const buf = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
+  if (!buf.length || buf.length > 1_500_000) return null;
+  const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  return { mime, buf };
+}
+
+async function puedeVerEvidencia(user, salidaId) {
+  const { rows } = await pool.query('SELECT salidas FROM app_state WHERE id = 1');
+  const salidas = rows[0]?.salidas || [];
+  const salida = salidas.find((s) => s.id === salidaId);
+  if (!salida || !user) return false;
+  if (user.rol === 'admin' || salida.vendedorId === user.id) return true;
+  if (user.rol !== 'jefe') return false;
+  const users = await getUsers();
+  const me = users.find((u) => u.id === user.id) || publicUser(user);
+  return teamIdsOf(me, users).has(salida.vendedorId);
+}
+
+app.post('/api/evidencias', requireAuth, async (req, res) => {
+  try {
+    const salidaId = String(req.body?.salidaId || '').trim();
+    const parsed = parseImageDataUrl(req.body?.image);
+    if (!salidaId || !parsed) {
+      return res.status(400).json({ error: 'La fotografía no es válida.' });
+    }
+    if (!(await puedeVerEvidencia(req.user, salidaId))) {
+      return res.status(403).json({ error: 'No puede guardar la foto de esta salida.' });
+    }
+    const id = `evi-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    await pool.query(
+      `INSERT INTO evidencias (id, salida_id, vendedor_id, mime, data) VALUES ($1,$2,$3,$4,$5)`,
+      [id, salidaId, req.user.id, parsed.mime, parsed.buf]
+    );
+    res.json({ id, salidaId });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'No se pudo guardar la fotografía.' });
+  }
+});
+
+app.get('/api/evidencias/:id', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM evidencias WHERE id = $1', [req.params.id]);
+    const row = rows[0];
+    if (!row) return res.status(404).json({ error: 'No se encontró la fotografía.' });
+    if (!(await puedeVerEvidencia(req.user, row.salida_id))) {
+      return res.status(403).json({ error: 'No puede ver esta fotografía.' });
+    }
+    res.setHeader('Content-Type', row.mime || 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(row.data);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'No se pudo abrir la fotografía.' });
+  }
+});
+
 app.use(express.static(distPath));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();

@@ -39,6 +39,13 @@ import {
   createProspect,
   normalizeNit,
   getTeamVendedores,
+  kmContable,
+  anularSalida,
+  corregirSalidaPendiente,
+  puedeTocarSalida,
+  visitasParaReintegro,
+  crearReintegro,
+  isRemoteMode,
   createCita,
   getCitasForUser,
   getCitaById,
@@ -53,6 +60,7 @@ import {
   LEGACY_PAGO_LABEL,
 } from './store.js';
 import { getGps, fileToDataUrl, sendToMake } from './webhook.js';
+import { apiUploadEvidencia, apiGetEvidenciaBlob } from './api.js';
 import {
   ensureLocationAccess,
   getLastFix,
@@ -851,7 +859,7 @@ function renderHome() {
       ${actionCard(
         '/dashboard',
         'Dashboard',
-        isJefe(user) ? 'Visitas y pendientes de su equipo.' : 'Sus visitas, salidas y métricas.',
+        isJefe(user) ? 'Cliente, hora y Excel de su equipo.' : 'Sus visitas, salidas y métricas.',
         'solicitudes'
       )}
       ${
@@ -1166,7 +1174,108 @@ function assertSalidaTimeWindow(fecha, hora) {
   }
 }
 
+function puedeVerFoto(salida) {
+  return Boolean(salida && (salida.evidenciaId || salida.evidenciaData));
+}
+
+async function abrirFotoSalida(salidaId) {
+  const salida = getSalidaById(salidaId);
+  if (!salida) return;
+  let url = salida.evidenciaData || '';
+  let revoke = false;
+  if (!url && salida.evidenciaId && isRemoteMode()) {
+    const blob = await apiGetEvidenciaBlob(salida.evidenciaId);
+    url = URL.createObjectURL(blob);
+    revoke = true;
+  }
+  if (!url) {
+    showToast('Esta visita no tiene fotografía guardada.', 'err');
+    return;
+  }
+  const prev = document.getElementById('foto-overlay');
+  prev?.remove();
+  const overlay = document.createElement('div');
+  overlay.id = 'foto-overlay';
+  overlay.className = 'fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/80 p-4';
+  overlay.innerHTML = `
+    <div class="max-h-[90vh] w-full max-w-lg overflow-hidden rounded-2xl bg-white shadow-2xl">
+      <div class="flex items-center justify-between gap-3 border-b border-slate-100 px-4 py-3">
+        <p class="truncate text-sm font-black text-slate-900">${escapeHtml(salida.cliente_registro_salida || 'Evidencia')}</p>
+        <button type="button" data-close-foto class="rounded-lg px-2 py-1 text-sm font-bold text-slate-500">Cerrar</button>
+      </div>
+      <img src="${url}" alt="Evidencia de la visita" class="max-h-[75vh] w-full object-contain bg-slate-900" />
+    </div>`;
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay || e.target.closest('[data-close-foto]')) {
+      overlay.remove();
+      if (revoke) URL.revokeObjectURL(url);
+    }
+  });
+  document.body.appendChild(overlay);
+}
+
+function renderCorregirSalida(salidaId) {
+  const user = getState().session;
+  const salida = getSalidaById(salidaId);
+  if (!puedeTocarSalida(user, salida) || salida.estado !== 'pendiente') {
+    showToast('Esa salida no se puede corregir.', 'err');
+    go(isJefe(user) ? '/dashboard?tab=bitacora' : '/visita', { replace: true });
+    return;
+  }
+  const back =
+    user.rol === 'admin'
+      ? '/admin/dashboard?tab=bitacora'
+      : isJefe(user)
+        ? '/dashboard?tab=bitacora'
+        : '/visita';
+  app.innerHTML = shell(
+    `
+    <form id="form-corregir" class="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <p class="text-sm text-slate-500">Corrija los datos mientras la salida sigue pendiente. Al cerrar la visita ya no se cambia.</p>
+      ${field('Cliente', 'cliente_registro_salida', { value: salida.cliente_registro_salida || '' })}
+      ${field('Contacto', 'contacto_registro_salida', { required: false, value: salida.contacto_registro_salida || '' })}
+      ${field('Teléfono', 'telefono_registro_salida', { required: false, value: salida.telefono_registro_salida || '' })}
+      ${field('Tipo de salida', 'tipo_registro_salida', { required: false, value: salida.tipo_registro_salida || '' })}
+      ${field('Hora', 'hora_registro_salida', { type: 'time', required: false, value: salida.hora_registro_salida || '' })}
+      ${field('Objetivo', 'objetivo_registro_salida', { type: 'textarea', required: false, value: salida.objetivo_registro_salida || '' })}
+      <button id="submit-btn" class="inline-flex w-full items-center justify-center rounded-xl bg-red-600 px-5 py-3.5 text-sm font-black uppercase text-white">Guardar corrección</button>
+    </form>
+    `,
+    { title: 'Corregir salida', showBack: true, backTo: back }
+  );
+  bindShell(user.rol === 'admin' ? '/admin' : '/');
+  bindFormSubmit('form-corregir', async (data) => {
+    const result = corregirSalidaPendiente(salidaId, data, getState().session);
+    if (!result.ok) throw new Error(result.error || 'No se pudo corregir.');
+    showToast('Salida corregida.');
+    go(back);
+  });
+}
+
+async function pedirAnularSalida(salidaId) {
+  const salida = getSalidaById(salidaId);
+  const user = getState().session;
+  if (!puedeTocarSalida(user, salida) || salida.estado !== 'pendiente') {
+    showToast('Esa salida no se puede anular.', 'err');
+    return;
+  }
+  const motivo = window.prompt('¿Anular esta salida? Escriba el motivo (opcional).', '') ;
+  if (motivo === null) return;
+  const result = anularSalida(salidaId, user, motivo);
+  if (!result.ok) {
+    showToast(result.error || 'No se pudo anular.', 'err');
+    return;
+  }
+  showToast('Salida anulada. Ya no cuenta como pendiente.');
+  render();
+}
+
 function renderSalida() {
+  const corregirId = new URLSearchParams(location.search).get('corregir') || '';
+  if (corregirId) {
+    renderCorregirSalida(corregirId);
+    return;
+  }
   const win = salidaTimeWindow();
   const user = getState().session;
   const tipos = resolveOptions(user, 'tipos_salida');
@@ -1226,13 +1335,19 @@ function renderSalida() {
         latitud_registro_salidas: gps.latitud,
         longitud_registro_salidas: gps.longitud,
         gps_accuracy_salida: gps.accuracy,
+        gps_fuente_salida: gps.source || '',
       };
       assertSalidaTimeWindow(payload.fecha_registro_salida, payload.hora_registro_salida);
       showToast('Registrando salida…');
-      const result = await sendToMake({ formulario: 'registro_salidas', ...payload });
       const { salida } = createPendingSalida(payload, user);
       markCitaRegistrada(c.id, salida.id);
-      showToast(`${result.message} GPS: ${gps.latitud}, ${gps.longitud}`);
+      let aviso = `Salida registrada. GPS: ${gps.latitud}, ${gps.longitud}`;
+      try {
+        await sendToMake({ formulario: 'registro_salidas', ...payload });
+      } catch {
+        aviso = 'Salida guardada en la plataforma. No se pudo avisar a Make.';
+      }
+      showToast(aviso);
       go('/');
     } catch (err) {
       showToast(err.message || 'No se pudo registrar la salida.', 'err');
@@ -1503,25 +1618,27 @@ function renderSalida() {
 
     btn.textContent = 'Obteniendo GPS…';
     const gps = await requireGpsOrPrompt();
-    btn.textContent = 'Enviando…';
-    const result = await sendToMake({
-      formulario: 'registro_salidas',
+    btn.textContent = 'Guardando…';
+    const salidaData = {
       ...payload,
       latitud_registro_salidas: gps.latitud,
       longitud_registro_salidas: gps.longitud,
       gps_accuracy_salida: gps.accuracy,
-    });
-    const { salida } = createPendingSalida(
-      {
-        ...payload,
-        latitud_registro_salidas: gps.latitud,
-        longitud_registro_salidas: gps.longitud,
-        gps_accuracy_salida: gps.accuracy,
-      },
-      session
-    );
+      gps_fuente_salida: gps.source || '',
+      cita_id: cita?.id || payload.cita_id || '',
+    };
+    const { salida } = createPendingSalida(salidaData, session);
     if (cita) markCitaRegistrada(cita.id, salida.id);
-    showToast(`${result.message} GPS: ${gps.latitud}, ${gps.longitud}`);
+    let aviso = `Salida registrada. GPS: ${gps.latitud}, ${gps.longitud}`;
+    try {
+      await sendToMake({
+        formulario: 'registro_salidas',
+        ...salidaData,
+      });
+    } catch {
+      aviso = 'Salida guardada en la plataforma. No se pudo avisar a Make.';
+    }
+    showToast(aviso);
     go('/');
   });
 }
@@ -1552,17 +1669,22 @@ function renderVisitaBacklog() {
             ${pending
               .map(
                 (s) => `
-              <button data-nav="/visita/${s.id}" class="card-lift w-full rounded-2xl border border-slate-200 bg-white p-4 text-left shadow-sm">
-                <div class="flex items-start justify-between gap-3">
-                  <div class="min-w-0">
-                    <div class="text-sm font-black text-slate-900 truncate">${escapeHtml(s.cliente_registro_salida || 'Sin cliente')}</div>
-                    <div class="mt-1 text-xs text-slate-500">${escapeHtml(s.fecha_registro_salida || '')} · ${escapeHtml(s.hora_registro_salida || '')}</div>
-                    <div class="mt-1 text-xs text-slate-600">${escapeHtml(s.tipo_registro_salida || 'Sin tipo')} · ${escapeHtml(s.contacto_registro_salida || 'Sin contacto')}${s.telefono_registro_salida ? ` · ${escapeHtml(s.telefono_registro_salida)}` : ''}</div>
-                    ${s.punto_referencia ? `<div class="mt-1 text-[11px] text-slate-400 truncate">${escapeHtml(s.punto_referencia)}</div>` : ''}
+              <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <button data-nav="/visita/${s.id}" class="w-full text-left">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                      <div class="text-sm font-black text-slate-900 truncate">${escapeHtml(s.cliente_registro_salida || 'Sin cliente')}</div>
+                      <div class="mt-1 text-xs text-slate-500">${escapeHtml(s.fecha_registro_salida || '')} · ${escapeHtml(s.hora_registro_salida || '')}</div>
+                      <div class="mt-1 text-xs text-slate-600">${escapeHtml(s.tipo_registro_salida || 'Sin tipo')} · ${escapeHtml(s.contacto_registro_salida || 'Sin contacto')}${s.telefono_registro_salida ? ` · ${escapeHtml(s.telefono_registro_salida)}` : ''}</div>
+                    </div>
+                    <span class="shrink-0 rounded-full bg-amber-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-amber-800">Pendiente</span>
                   </div>
-                  <span class="shrink-0 rounded-full bg-amber-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-amber-800">Pendiente</span>
+                </button>
+                <div class="mt-3 flex gap-3 border-t border-slate-100 pt-3">
+                  <button type="button" data-nav="/salida?corregir=${escapeHtml(s.id)}" class="text-xs font-bold text-slate-600">Corregir</button>
+                  <button type="button" data-anular="${escapeHtml(s.id)}" class="text-xs font-bold text-red-600">Anular</button>
                 </div>
-              </button>`
+              </div>`
               )
               .join('')}
           </div>`
@@ -1576,6 +1698,9 @@ function renderVisitaBacklog() {
   );
   bindShell('/');
   bindGpsBanner();
+  document.querySelectorAll('[data-anular]').forEach((btn) => {
+    btn.addEventListener('click', () => pedirAnularSalida(btn.dataset.anular));
+  });
 }
 
 function renderVisitaForm(salidaId) {
@@ -1704,14 +1829,46 @@ function renderVisitaForm(salidaId) {
     const gps = await requireGpsOrPrompt();
     btn.textContent = 'Procesando imagen…';
     const foto = await fileToDataUrl(file);
-    const km = distanceKm(
+    const bruto = distanceKm(
       current.latitud_registro_salidas,
       current.longitud_registro_salidas,
       gps.latitud,
       gps.longitud
     );
-    btn.textContent = 'Enviando…';
-    const result = await sendToMake({
+    const confiable =
+      (current.gps_fuente_salida || 'gps') !== 'ip' &&
+      (gps.source || '') !== 'ip' &&
+      !(Number(current.gps_accuracy_salida) >= 5000) &&
+      !(Number(gps.accuracy) >= 5000);
+    const km = confiable ? bruto : null;
+    btn.textContent = 'Guardando foto…';
+    let evidenciaId = '';
+    let evidenciaData = '';
+    if (isRemoteMode()) {
+      const up = await apiUploadEvidencia(salidaId, foto);
+      evidenciaId = up.id;
+    } else {
+      evidenciaData = foto;
+    }
+    markSalidaVisitada(salidaId, {
+      reporte_tardio: esTardio,
+      fecha_reporte_real: nowParts().fecha,
+      dias_retraso: diasRetraso,
+      latitud_reporte_visitas: gps.latitud,
+      longitud_reporte_visitas: gps.longitud,
+      gps_accuracy_visita: gps.accuracy,
+      gps_fuente_visita: gps.source || '',
+      distancia_km: km,
+      tipo_visita: data.tipo_visita,
+      informe_visitas: data.informe_visitas,
+      tiene_evidencia: true,
+      evidenciaId,
+      evidenciaData,
+    });
+    btn.textContent = 'Avisando…';
+    let aviso = `Visita guardada.${km != null ? ` · ${km} km` : ' · Sin GPS, esos km no entran al reintegro.'}`;
+    try {
+      await sendToMake({
       formulario: 'reportes_visitas',
       fecha_registro_salida: current.fecha_registro_salida,
       hora_registro_salida: current.hora_registro_salida,
@@ -1744,21 +1901,10 @@ function renderVisitaForm(salidaId) {
       distancia_km: km,
       galeria_fotos_reporte_visitas: foto,
     });
-    markSalidaVisitada(salidaId, {
-      reporte_tardio: esTardio,
-      fecha_reporte_real: nowParts().fecha,
-      dias_retraso: diasRetraso,
-      latitud_reporte_visitas: gps.latitud,
-      longitud_reporte_visitas: gps.longitud,
-      gps_accuracy_visita: gps.accuracy,
-      distancia_km: km,
-      tipo_visita: data.tipo_visita,
-      informe_visitas: data.informe_visitas,
-      tiene_evidencia: true,
-    });
-    showToast(
-      `${result.message}${km != null ? ` · ${km} km` : ''} · GPS visita: ${gps.latitud}, ${gps.longitud}`
-    );
+    } catch {
+      aviso = 'Visita guardada en la plataforma. No se pudo avisar a Make.';
+    }
+    showToast(aviso);
     go('/visita');
   });
 }
@@ -1774,7 +1920,8 @@ function renderVisita() {
 }
 
 function renderReintegro() {
-  if (!resolveCombustible(getState().session)) {
+  const user = getState().session;
+  if (!resolveCombustible(user)) {
     showToast('El reintegro de combustible está desactivado.', 'err');
     go('/', { replace: true, animate: false });
     return;
@@ -1783,29 +1930,107 @@ function renderReintegro() {
   const start = new Date(today);
   start.setDate(today.getDate() - 6);
   const toDate = (d) => localIsoDay(d);
+  const desde0 = toDate(start);
+  const hasta0 = toDate(today);
+  const previos = (getState().reintegros || []).filter((r) => r.vendedorId === user.id).slice(0, 8);
+
+  const pintar = (desde, hasta) => {
+    const filas = visitasParaReintegro(user.id, desde, hasta);
+    const km = Math.round(filas.reduce((sum, v) => sum + (v.km || 0), 0) * 100) / 100;
+    const conGps = filas.filter((v) => v.km != null).length;
+    return { filas, km, conGps };
+  };
+  let vista = pintar(desde0, hasta0);
+
+  const tabla = () =>
+    vista.filas.length
+      ? `<div class="overflow-x-auto rounded-xl border border-slate-200">
+          <table class="w-full min-w-[520px] text-left text-xs text-slate-600">
+            <thead class="bg-slate-50 text-[11px] font-bold uppercase text-slate-400"><tr>
+              <th class="px-3 py-2">Fecha</th><th class="px-3 py-2">Cliente</th><th class="px-3 py-2">Tipo</th><th class="px-3 py-2">Km</th>
+            </tr></thead>
+            <tbody>
+              ${vista.filas
+                .map(
+                  (v) => `<tr class="border-t border-slate-100">
+                    <td class="px-3 py-2">${escapeHtml(v.fecha)}</td>
+                    <td class="px-3 py-2">${escapeHtml(v.cliente || '—')}</td>
+                    <td class="px-3 py-2">${escapeHtml(v.tipo || '—')}</td>
+                    <td class="px-3 py-2">${v.km != null ? v.km : 'Sin GPS'}</td>
+                  </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>`
+      : '<p class="rounded-xl bg-slate-50 px-3 py-3 text-sm text-slate-500">No hay visitas cerradas en este periodo.</p>';
 
   app.innerHTML = shell(
     `
     <form id="form-reintegro" class="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <p class="text-sm text-slate-500">Se solicitará el reintegro de las visitas pendientes del periodo indicado.</p>
+      <p class="text-sm text-slate-500">El reintegro queda guardado aquí. Solo suman kilómetros con GPS. La ubicación por red no cuenta.</p>
       <div class="grid gap-4 sm:grid-cols-2">
-        ${field('Inicio del periodo', 'fecha_inicio_periodo', { type: 'date', value: toDate(start) })}
-        ${field('Fin del periodo', 'fecha_fin_periodo', { type: 'date', value: toDate(today) })}
+        ${field('Inicio del periodo', 'fecha_inicio_periodo', { type: 'date', value: desde0 })}
+        ${field('Fin del periodo', 'fecha_fin_periodo', { type: 'date', value: hasta0 })}
       </div>
+      <div id="reintegro-resumen" class="rounded-xl bg-slate-50 px-3 py-3 text-sm text-slate-700">
+        ${vista.filas.length} visita${vista.filas.length === 1 ? '' : 's'} · ${vista.conGps} con GPS · <strong>${vista.km} km</strong>
+      </div>
+      <div id="reintegro-tabla">${tabla()}</div>
       ${field('Observaciones', 'observaciones_reintegro', { type: 'textarea', required: false, placeholder: 'Opcional' })}
-      <button id="submit-btn" class="inline-flex w-full items-center justify-center rounded-xl bg-red-600 px-5 py-3.5 text-sm font-black uppercase tracking-tight text-white shadow-lg hover:bg-red-700">Solicitar reintegro</button>
+      <button id="submit-btn" class="inline-flex w-full items-center justify-center rounded-xl bg-red-600 px-5 py-3.5 text-sm font-black uppercase tracking-tight text-white shadow-lg hover:bg-red-700">Registrar reintegro</button>
     </form>
+    ${
+      previos.length
+        ? `<section class="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h3 class="text-xs font-black uppercase tracking-wider text-slate-900">Reintegros ya registrados</h3>
+            <div class="mt-3 space-y-2">
+              ${previos
+                .map(
+                  (r) => `<div class="rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    <span class="font-bold text-slate-900">${escapeHtml(r.desde)} → ${escapeHtml(r.hasta)}</span>
+                    · ${r.km} km · ${(r.visitas || []).length} visitas
+                  </div>`
+                )
+                .join('')}
+            </div>
+          </section>`
+        : ''
+    }
     `,
     { title: 'Reintegro', showBack: true, backTo: '/' }
   );
   bindShell('/');
+  const form = document.getElementById('form-reintegro');
+  const refrescar = () => {
+    const fd = new FormData(form);
+    vista = pintar(String(fd.get('fecha_inicio_periodo') || ''), String(fd.get('fecha_fin_periodo') || ''));
+    document.getElementById('reintegro-resumen').innerHTML = `${vista.filas.length} visita${vista.filas.length === 1 ? '' : 's'} · ${vista.conGps} con GPS · <strong>${vista.km} km</strong>`;
+    document.getElementById('reintegro-tabla').innerHTML = tabla();
+  };
+  form.querySelectorAll('input[type="date"]').forEach((input) => input.addEventListener('change', refrescar));
   bindFormSubmit('form-reintegro', async (data, btn) => {
-    btn.textContent = 'Enviando…';
-    const result = await sendToMake({
-      formulario: 'solicitud_reintegro',
-      ...data,
+    btn.textContent = 'Guardando…';
+    const { reintegro } = crearReintegro(user, {
+      desde: data.fecha_inicio_periodo,
+      hasta: data.fecha_fin_periodo,
+      observaciones: data.observaciones_reintegro,
     });
-    showToast(result.message);
+    let aviso = `Reintegro guardado · ${reintegro.km} km.`;
+    try {
+      await sendToMake({
+        formulario: 'solicitud_reintegro',
+        fecha_inicio_periodo: reintegro.desde,
+        fecha_fin_periodo: reintegro.hasta,
+        observaciones_reintegro: reintegro.observaciones,
+        km_reintegro: reintegro.km,
+        visitas_reintegro: reintegro.visitas,
+        reintegro_id: reintegro.id,
+      });
+    } catch {
+      aviso = 'Reintegro guardado en la plataforma. No se pudo avisar a Make.';
+    }
+    showToast(aviso);
     go('/');
   });
 }
@@ -1959,7 +2184,7 @@ function renderCitas() {
           .filter((t) => t.id !== user.id)
           .map(
             (t) =>
-              `<option value="${t.id}">${escapeHtml(t.nombre)} (${escapeHtml(t.pais || '')})</option>`
+              `<option value="${t.id}">${escapeHtml(t.nombre)} (${escapeHtml(t.pais || '')}${t.rol === 'sac' ? ' · SAC' : ''})</option>`
           )
           .join('')}`,
       })
@@ -2171,31 +2396,88 @@ function dashIsoDay(offsetDays = 0) {
   return localIsoDay(d);
 }
 
+async function exportarHojas(hojas, filename) {
+  const mod = await import('xlsx');
+  const XLSX = mod.utils ? mod : mod.default;
+  const wb = XLSX.utils.book_new();
+  for (const { nombre, filas } of hojas) {
+    const sheet = XLSX.utils.json_to_sheet(
+      filas.length ? filas : [{ Aviso: 'Sin registros con este filtro' }]
+    );
+    XLSX.utils.book_append_sheet(wb, sheet, nombre.slice(0, 31));
+  }
+  XLSX.writeFile(wb, filename);
+}
+
+function horaDeIso(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function normNombreCliente(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+/** Cita ↔ salida: primero por id, si no por ejecutivo + día + cliente. */
+function salidaDeCita(cita, salidas) {
+  if (!cita) return null;
+  if (cita.salidaId) {
+    const byId = salidas.find((s) => s.id === cita.salidaId);
+    if (byId) return byId;
+  }
+  const porCita = salidas.find((s) => s.citaId && s.citaId === cita.id && s.estado !== 'anulada');
+  if (porCita) return porCita;
+  const name = normNombreCliente(cita.clienteNombre);
+  const day = String(cita.fecha || '').trim();
+  if (!name || !day) return null;
+  return (
+    salidas.find(
+      (s) =>
+        s.vendedorId === cita.vendedorId &&
+        dashboardDayKey(s.fecha_registro_salida || s.createdAt) === day &&
+        s.estado !== 'anulada' &&
+        normNombreCliente(s.cliente_registro_salida) === name
+    ) || null
+  );
+}
+
 function renderDashboard() {
   const user = getState().session;
   const isAdmin = user.rol === 'admin';
   const personalDash = !isAdmin && !isJefe(user);
   const state = getState();
   const params = new URLSearchParams(location.search);
+  const tabRaw = params.get('tab');
   const tabSel = personalDash
-    ? params.get('tab') === 'clientes'
+    ? tabRaw === 'clientes'
       ? 'clientes'
       : 'global'
-    : params.get('tab') === 'ejecutivos'
-      ? 'ejecutivos'
+    : tabRaw === 'ejecutivos' || tabRaw === 'bitacora'
+      ? tabRaw
       : 'global';
   const paisSel = personalDash ? '' : params.get('pais') || '';
   const ejecutivoSel = personalDash ? user.id : params.get('ejecutivo') || '';
   const clienteSel = personalDash ? params.get('cliente') || '' : '';
   const desde = params.get('desde') || '';
   const hasta = params.get('hasta') || '';
+  const estadoRaw = params.get('estado') || '';
+  const estadoSel =
+    !personalDash &&
+    tabSel === 'bitacora' &&
+    (estadoRaw === 'pendiente' || estadoRaw === 'visitada' || estadoRaw === 'anulada')
+      ? estadoRaw
+      : '';
   const basePath = isAdmin ? '/admin/dashboard' : '/dashboard';
+  if (!personalDash && params.get('corregir')) {
+    renderCorregirSalida(params.get('corregir'));
+    return;
+  }
 
-  let ejecutivos = personalDash
-    ? [user]
-    : isAdmin
-      ? getEjecutivos()
-      : getTeamVendedores(user);
+  let ejecutivos = personalDash ? [user] : getTeamVendedores(user);
   if (paisSel) ejecutivos = ejecutivos.filter((u) => u.pais === paisSel);
   if (ejecutivoSel) ejecutivos = ejecutivos.filter((u) => u.id === ejecutivoSel);
   const teamIds = new Set(ejecutivos.map((u) => u.id));
@@ -2217,15 +2499,13 @@ function renderDashboard() {
     const day = dashboardDayKey(s.fecha_registro_salida || s.createdAt);
     return inRange(day);
   });
-  const visitadas = salidasAll.filter((s) => s.estado === 'visitada');
-  const pendientes = salidasAll.filter((s) => s.estado === 'pendiente');
-  const kmTotal = visitadas.reduce(
-    (sum, s) => sum + (Number.isFinite(Number(s.distancia_km)) ? Number(s.distancia_km) : 0),
-    0
-  );
+  const salidasVivas = salidasAll.filter((s) => s.estado !== 'anulada');
+  const visitadas = salidasVivas.filter((s) => s.estado === 'visitada');
+  const pendientes = salidasVivas.filter((s) => s.estado === 'pendiente');
+  const kmTotal = visitadas.reduce((sum, s) => sum + (kmContable(s) || 0), 0);
   const kmAvg = visitadas.length ? Math.round((kmTotal / visitadas.length) * 100) / 100 : 0;
-  const cierrePct = salidasAll.length
-    ? Math.round((visitadas.length / salidasAll.length) * 100)
+  const cierrePct = salidasVivas.length
+    ? Math.round((visitadas.length / salidasVivas.length) * 100)
     : 0;
   const fotoPct = visitadas.length ? Math.round((visitadas.filter((s) => s.tiene_evidencia).length / visitadas.length) * 100) : 0;
   const tardioPct = visitadas.length
@@ -2251,7 +2531,7 @@ function renderDashboard() {
     ejecutivos.length && clientes ? Math.round((clientes / ejecutivos.length) * 10) / 10 : 0;
 
   const byDayMap = new Map();
-  for (const s of salidasAll) {
+  for (const s of salidasVivas) {
     const day = dashboardDayKey(s.fecha_registro_salida || s.createdAt) || 'sin-fecha';
     if (!byDayMap.has(day)) byDayMap.set(day, { salidas: 0, visitas: 0, km: 0 });
     byDayMap.get(day).salidas += 1;
@@ -2261,7 +2541,7 @@ function renderDashboard() {
     if (!byDayMap.has(day)) byDayMap.set(day, { salidas: 0, visitas: 0, km: 0 });
     const row = byDayMap.get(day);
     row.visitas += 1;
-    row.km += Number.isFinite(Number(s.distancia_km)) ? Number(s.distancia_km) : 0;
+    row.km += kmContable(s) || 0;
   }
   const dayLabels = [...byDayMap.keys()].filter((d) => d !== 'sin-fecha').sort();
   const daySalidas = dayLabels.map((d) => byDayMap.get(d).salidas);
@@ -2279,12 +2559,9 @@ function renderDashboard() {
 
   const rows = ejecutivos
     .map((u) => {
-      const salidas = salidasAll.filter((s) => s.vendedorId === u.id);
+      const salidas = salidasVivas.filter((s) => s.vendedorId === u.id);
       const vis = salidas.filter((s) => s.estado === 'visitada');
-      const km = vis.reduce(
-        (sum, s) => sum + (Number.isFinite(Number(s.distancia_km)) ? Number(s.distancia_km) : 0),
-        0
-      );
+      const km = vis.reduce((sum, s) => sum + (kmContable(s) || 0), 0);
       const fotos = vis.filter((s) => s.tiene_evidencia).length;
       return {
         id: u.id,
@@ -2329,6 +2606,7 @@ function renderDashboard() {
       cliente: personalDash ? clienteSel : '',
       desde,
       hasta,
+      estado: estadoSel,
       ...extra,
     };
     if (personalDash) {
@@ -2341,6 +2619,9 @@ function renderDashboard() {
       : ['pais', 'ejecutivo', 'desde', 'hasta']) {
       const v = String(merged[key] || '').trim();
       if (v) q.set(key, v);
+    }
+    if (!personalDash && merged.tab === 'bitacora' && merged.estado) {
+      q.set('estado', merged.estado);
     }
     const qs = q.toString();
     return qs ? `${basePath}?${qs}` : basePath;
@@ -2374,11 +2655,11 @@ function renderDashboard() {
       <div class="mt-4 ${tall ? 'h-72' : 'h-56'}"><canvas id="${canvasId}"></canvas></div>
     </section>`;
 
-  const allEjecOptions = (isAdmin ? getEjecutivos() : getTeamVendedores(user))
+  const allEjecOptions = getTeamVendedores(user)
     .filter((u) => !paisSel || u.pais === paisSel)
     .map(
       (u) =>
-        `<option value="${u.id}" ${ejecutivoSel === u.id ? 'selected' : ''}>${escapeHtml(u.nombre)} (${escapeHtml(u.pais || '—')})</option>`
+        `<option value="${u.id}" ${ejecutivoSel === u.id ? 'selected' : ''}>${escapeHtml(u.nombre)} (${escapeHtml(u.pais || '—')}${u.rol === 'sac' ? ' · SAC' : ''})</option>`
     )
     .join('');
 
@@ -2565,8 +2846,9 @@ function renderDashboard() {
               <div>Con foto<strong class="mt-0.5 block text-sm text-slate-900">${r.fotos}</strong></div>
               <div>% cierre<strong class="mt-0.5 block text-sm text-slate-900">${r.cierre}%</strong></div>
             </div>
-            <div class="mt-auto border-t border-slate-200/80 pt-3">
-              <button data-nav="${escapeHtml(buildQuery({ tab: 'ejecutivos', ejecutivo: r.id }))}" class="text-xs font-bold text-red-600 hover:underline">Ver solo este ejecutivo</button>
+            <div class="mt-auto flex flex-wrap gap-x-3 gap-y-1 border-t border-slate-200/80 pt-3">
+              <button data-nav="${escapeHtml(buildQuery({ tab: 'bitacora', ejecutivo: r.id }))}" class="text-xs font-bold text-red-600 hover:underline">Ver visitas</button>
+              <button data-nav="${escapeHtml(buildQuery({ tab: 'ejecutivos', ejecutivo: r.id }))}" class="text-xs font-bold text-slate-500 hover:underline">Ver solo este ejecutivo</button>
             </div>
           </article>`
                 )
@@ -2574,6 +2856,155 @@ function renderDashboard() {
             : '<p class="text-sm text-slate-400 sm:col-span-2 xl:col-span-3">No hay ejecutivos con estos filtros.</p>'
         }
       </div>
+    </section>`;
+
+  const userById = new Map((state.users || []).map((u) => [u.id, u]));
+  const nombreEjec = (id, fallback) => userById.get(id)?.nombre || fallback || '—';
+  const salidasEquipo = (state.salidas || []).filter((s) => teamIds.has(s.vendedorId));
+  const citasEquipo = (state.citas || []).filter((c) => teamIds.has(c.vendedorId));
+  const visitasLista = [...salidasAll]
+    .filter((s) => !estadoSel || s.estado === estadoSel)
+    .sort((a, b) => {
+      const ka = `${dashboardDayKey(a.fecha_registro_salida || a.createdAt)} ${a.hora_registro_salida || ''}`;
+      const kb = `${dashboardDayKey(b.fecha_registro_salida || b.createdAt)} ${b.hora_registro_salida || ''}`;
+      return kb.localeCompare(ka);
+    });
+  const citasPeriodo = citasEquipo
+    .filter((c) => inRange(String(c.fecha || '').trim()))
+    .sort((a, b) => `${a.fecha} ${a.hora || ''}`.localeCompare(`${b.fecha} ${b.hora || ''}`));
+  const citasConSalida = citasPeriodo.map((c) => ({ cita: c, salida: salidaDeCita(c, salidasEquipo) }));
+  const salidaIdsConCita = new Set(
+    citasEquipo.map((c) => salidaDeCita(c, salidasEquipo)?.id).filter(Boolean)
+  );
+  const salidasSinCita = salidasAll.filter((s) => s.estado !== 'anulada' && !salidaIdsConCita.has(s.id));
+  const hoyDia = localIsoDay();
+  const agendadasSinSalida = citasConSalida.filter(
+    (x) => !x.salida && x.cita.estado !== 'cancelada'
+  );
+  const BITACORA_TOPE = 200;
+  const visitasVisibles = visitasLista.slice(0, BITACORA_TOPE);
+  const agendaVisible = citasConSalida.slice(0, BITACORA_TOPE);
+  const chipEstado = (id, label) => {
+    const on = estadoSel === id;
+    return `<button data-nav="${escapeHtml(buildQuery({ tab: 'bitacora', estado: id }))}" class="rounded-full border px-3 py-1.5 text-xs font-bold ${on ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600'}">${label}</button>`;
+  };
+  const filaVisitaHtml = (s) => {
+    const dia = dashboardDayKey(s.fecha_registro_salida || s.createdAt) || '—';
+    const reporteDia = dashboardDayKey(s.fecha_reporte_real || s.visitedAt);
+    const reporteHora = horaDeIso(s.visitedAt);
+    const reporte = [reporteDia, reporteHora].filter(Boolean).join(' ') || '—';
+    const km = kmContable(s);
+    const tipo = s.tipo_visita || s.tipo_registro_salida || '—';
+    const estado =
+      s.estado === 'visitada'
+        ? '<span class="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700">Visitada</span>'
+        : s.estado === 'anulada'
+          ? '<span class="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-600">Anulada</span>'
+          : '<span class="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-700">Pendiente</span>';
+    const foto = puedeVerFoto(s)
+      ? `<button type="button" data-foto="${escapeHtml(s.id)}" class="font-bold text-red-600">Ver</button>`
+      : s.tiene_evidencia
+        ? 'Sí'
+        : 'No';
+    const acciones =
+      s.estado === 'pendiente'
+        ? `<div class="mt-1 flex gap-2"><button type="button" data-nav="${escapeHtml(`${basePath}?tab=bitacora&corregir=${s.id}`)}" class="font-bold text-slate-500">Corregir</button><button type="button" data-anular="${escapeHtml(s.id)}" class="font-bold text-red-600">Anular</button></div>`
+        : '';
+    return `<tr class="border-t border-slate-100">
+      <td class="px-3 py-2 font-semibold text-slate-900">${escapeHtml(nombreEjec(s.vendedorId, s.vendedorNombre))}${acciones}</td>
+      <td class="px-3 py-2">${escapeHtml(s.cliente_registro_salida || '—')}</td>
+      <td class="whitespace-nowrap px-3 py-2">${escapeHtml(dia)}</td>
+      <td class="whitespace-nowrap px-3 py-2">${escapeHtml(s.hora_registro_salida || '—')}</td>
+      <td class="px-3 py-2">${estado}</td>
+      <td class="whitespace-nowrap px-3 py-2">${escapeHtml(reporte)}</td>
+      <td class="px-3 py-2">${escapeHtml(tipo)}</td>
+      <td class="px-3 py-2">${km != null ? km : s.km_no_gps || s.gps_fuente_salida === 'ip' || s.gps_fuente_visita === 'ip' ? 'Sin GPS' : '—'}</td>
+      <td class="px-3 py-2">${foto}</td>
+    </tr>`;
+  };
+  const resultadoCita = (cita, salida) => {
+    if (cita.estado === 'cancelada') return { texto: 'Cancelada', cls: 'bg-slate-100 text-slate-600' };
+    if (salida?.estado === 'anulada') return { texto: 'Salida anulada', cls: 'bg-slate-100 text-slate-600' };
+    if (salida && salida.estado !== 'anulada') return { texto: 'Salió', cls: 'bg-emerald-50 text-emerald-700' };
+    if (cita.fecha && cita.fecha < hoyDia) return { texto: 'Agendada, no salió', cls: 'bg-red-50 text-red-700' };
+    return { texto: 'Agendada, aún sin salida', cls: 'bg-amber-50 text-amber-800' };
+  };
+  const filaAgendaHtml = ({ cita, salida }) => {
+    const res = resultadoCita(cita, salida);
+    return `<tr class="border-t border-slate-100">
+      <td class="px-3 py-2 font-semibold text-slate-900">${escapeHtml(nombreEjec(cita.vendedorId, cita.vendedorNombre))}</td>
+      <td class="px-3 py-2">${escapeHtml(cita.clienteNombre || '—')}</td>
+      <td class="whitespace-nowrap px-3 py-2">${escapeHtml(cita.fecha || '—')}</td>
+      <td class="whitespace-nowrap px-3 py-2">${escapeHtml(cita.hora || '—')}</td>
+      <td class="px-3 py-2"><span class="rounded-full px-2 py-0.5 text-[11px] font-bold ${res.cls}">${escapeHtml(res.texto)}</span></td>
+      <td class="px-3 py-2">${salida ? escapeHtml(salida.hora_registro_salida || 'Registrada') : '—'}</td>
+    </tr>`;
+  };
+  const bitacoraBody = `
+    <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-black uppercase tracking-wider text-slate-900">Bitácora del equipo</h3>
+          <p class="mt-0.5 max-w-2xl text-xs text-slate-500">Cada salida con cliente, hora y estado. Abajo, las citas del mismo periodo contra lo que sí se registró.</p>
+        </div>
+        <button type="button" id="dash-export" class="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-black uppercase tracking-wide text-slate-700 hover:border-red-300 hover:text-red-700">Descargar Excel</button>
+      </div>
+      <div class="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        <div class="rounded-xl bg-slate-50 px-3 py-2"><p class="text-[11px] font-bold uppercase text-slate-400">Salidas</p><p class="text-lg font-black text-slate-900">${salidasAll.length}</p></div>
+        <div class="rounded-xl bg-slate-50 px-3 py-2"><p class="text-[11px] font-bold uppercase text-slate-400">Visitadas</p><p class="text-lg font-black text-emerald-700">${visitadas.length}</p></div>
+        <div class="rounded-xl bg-slate-50 px-3 py-2"><p class="text-[11px] font-bold uppercase text-slate-400">Pendientes</p><p class="text-lg font-black ${pendientes.length ? 'text-amber-700' : 'text-slate-900'}">${pendientes.length}</p></div>
+        <div class="rounded-xl bg-slate-50 px-3 py-2"><p class="text-[11px] font-bold uppercase text-slate-400">Citas</p><p class="text-lg font-black text-slate-900">${citasPeriodo.length}</p></div>
+        <div class="rounded-xl bg-slate-50 px-3 py-2"><p class="text-[11px] font-bold uppercase text-slate-400">Sin salir</p><p class="text-lg font-black ${agendadasSinSalida.length ? 'text-red-700' : 'text-slate-900'}">${agendadasSinSalida.length}</p></div>
+        <div class="rounded-xl bg-slate-50 px-3 py-2"><p class="text-[11px] font-bold uppercase text-slate-400">Salida sin cita</p><p class="text-lg font-black text-slate-900">${salidasSinCita.length}</p></div>
+      </div>
+      <div class="mt-4 flex flex-wrap gap-2">
+        ${chipEstado('', 'Todas')}
+        ${chipEstado('pendiente', 'Pendientes')}
+        ${chipEstado('visitada', 'Visitadas')}
+        ${chipEstado('anulada', 'Anuladas')}
+      </div>
+      <div class="mt-4 overflow-x-auto rounded-xl border border-slate-200">
+        <table class="min-w-[760px] w-full text-left text-xs text-slate-600">
+          <thead class="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-400">
+            <tr>
+              <th class="px-3 py-2">Ejecutivo</th>
+              <th class="px-3 py-2">Cliente</th>
+              <th class="px-3 py-2">Fecha</th>
+              <th class="px-3 py-2">Hora</th>
+              <th class="px-3 py-2">Estado</th>
+              <th class="px-3 py-2">Reporte</th>
+              <th class="px-3 py-2">Tipo</th>
+              <th class="px-3 py-2">Km</th>
+              <th class="px-3 py-2">Foto</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${visitasVisibles.length ? visitasVisibles.map(filaVisitaHtml).join('') : '<tr><td colspan="9" class="px-3 py-6 text-sm text-slate-400">No hay salidas con estos filtros.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+      ${visitasLista.length > BITACORA_TOPE ? `<p class="mt-2 text-xs text-slate-500">Se muestran ${BITACORA_TOPE} de ${visitasLista.length}. El Excel trae todas.</p>` : ''}
+
+      <h4 class="mt-6 text-sm font-black uppercase tracking-wider text-slate-900">Citas contra salidas</h4>
+      <p class="mt-0.5 text-xs text-slate-500">Sirve para ver quién agendó el día y quién registró la salida. “Agendada, no salió” es una cita de un día ya pasado sin salida.</p>
+      <div class="mt-3 overflow-x-auto rounded-xl border border-slate-200">
+        <table class="min-w-[680px] w-full text-left text-xs text-slate-600">
+          <thead class="bg-slate-50 text-[11px] font-bold uppercase tracking-wide text-slate-400">
+            <tr>
+              <th class="px-3 py-2">Ejecutivo</th>
+              <th class="px-3 py-2">Cliente</th>
+              <th class="px-3 py-2">Fecha</th>
+              <th class="px-3 py-2">Hora cita</th>
+              <th class="px-3 py-2">Resultado</th>
+              <th class="px-3 py-2">Hora salida</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${agendaVisible.length ? agendaVisible.map(filaAgendaHtml).join('') : '<tr><td colspan="6" class="px-3 py-6 text-sm text-slate-400">No hay citas en este periodo.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+      ${citasConSalida.length > BITACORA_TOPE ? `<p class="mt-2 text-xs text-slate-500">Se muestran ${BITACORA_TOPE} de ${citasConSalida.length} citas. El Excel trae todas.</p>` : ''}
     </section>`;
 
   app.innerHTML = shell(
@@ -2584,7 +3015,7 @@ function renderDashboard() {
       <p class="mt-1 max-w-3xl text-sm text-slate-500">${
         personalDash
           ? 'Resumen de salidas y visitas. Global es el total del periodo; Clientes filtra uno concreto.'
-          : 'Números claros. Use Global para el resumen y Ejecutivos para el detalle persona por persona.'
+          : 'Números claros. Global es el resumen, Ejecutivos la persona y Bitácora el cliente, la hora y si salió.'
       }</p>
     </div>
 
@@ -2597,6 +3028,7 @@ function renderDashboard() {
         : `<div class="mb-4 flex flex-wrap gap-2">
       <button data-nav="${escapeHtml(buildQuery({ tab: 'global' }))}" class="rounded-full border px-4 py-2 text-xs font-black uppercase tracking-wide ${tabSel === 'global' ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600'}">Global</button>
       <button data-nav="${escapeHtml(buildQuery({ tab: 'ejecutivos' }))}" class="rounded-full border px-4 py-2 text-xs font-black uppercase tracking-wide ${tabSel === 'ejecutivos' ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600'}">Ejecutivos</button>
+      <button data-nav="${escapeHtml(buildQuery({ tab: 'bitacora' }))}" class="rounded-full border px-4 py-2 text-xs font-black uppercase tracking-wide ${tabSel === 'bitacora' ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600'}">Bitácora</button>
     </div>`
     }
 
@@ -2607,7 +3039,7 @@ function renderDashboard() {
       <button data-nav="${escapeHtml(buildQuery({ desde: '', hasta: '' }))}" class="rounded-full border px-3 py-1.5 text-xs font-bold ${!desde && !hasta ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600'}">Todo el historial</button>
     </div>
 
-    <form id="dash-filters" class="mb-4 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2 ${personalDash ? 'lg:grid-cols-4' : 'lg:grid-cols-5'}">
+    <form id="dash-filters" class="mb-4 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2 ${personalDash ? 'lg:grid-cols-4' : tabSel === 'bitacora' ? 'lg:grid-cols-6' : 'lg:grid-cols-5'}">
       <input type="hidden" name="tab" value="${tabSel}" />
       ${
         personalDash
@@ -2637,7 +3069,20 @@ function renderDashboard() {
           <option value="">Todos</option>
           ${allEjecOptions}
         </select>
+      </div>
+      ${
+        tabSel === 'bitacora'
+          ? `<div>
+        <label class="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-400">Estado</label>
+        <select name="estado" class="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm">
+          <option value="">Todas</option>
+          <option value="pendiente" ${estadoSel === 'pendiente' ? 'selected' : ''}>Pendientes</option>
+          <option value="visitada" ${estadoSel === 'visitada' ? 'selected' : ''}>Visitadas</option>
+          <option value="anulada" ${estadoSel === 'anulada' ? 'selected' : ''}>Anuladas</option>
+        </select>
       </div>`
+          : ''
+      }`
       }
       <div>
         <label class="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-400">Desde</label>
@@ -2653,13 +3098,22 @@ function renderDashboard() {
       </div>
     </form>
 
-    ${!personalDash && tabSel === 'ejecutivos' ? ejecutivosBody : globalBody}
+    ${!personalDash && tabSel === 'ejecutivos' ? ejecutivosBody : !personalDash && tabSel === 'bitacora' ? bitacoraBody : globalBody}
     `,
     { title: 'Dashboard', showBack: true, backTo: isAdmin ? '/admin' : '/', wide: true }
   );
 
   if (isAdmin) bindAdminSubShell();
   else bindShell('/');
+
+  document.querySelectorAll('[data-foto]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      abrirFotoSalida(btn.dataset.foto).catch((err) => showToast(err.message || 'No se pudo abrir la foto.', 'err'));
+    });
+  });
+  document.querySelectorAll('[data-anular]').forEach((btn) => {
+    btn.addEventListener('click', () => pedirAnularSalida(btn.dataset.anular));
+  });
 
   const dashFilters = document.getElementById('dash-filters');
   if (dashFilters?.querySelector('[data-client-combobox]')) {
@@ -2674,7 +3128,11 @@ function renderDashboard() {
       if (tabSel === 'clientes') q.set('tab', 'clientes');
     } else {
       const tab = String(fd.get('tab') || tabSel || 'global');
-      if (tab === 'ejecutivos') q.set('tab', 'ejecutivos');
+      if (tab === 'ejecutivos' || tab === 'bitacora') q.set('tab', tab);
+      if (tab === 'bitacora') {
+        const estado = String(fd.get('estado') || '').trim();
+        if (estado === 'pendiente' || estado === 'visitada' || estado === 'anulada') q.set('estado', estado);
+      }
     }
     for (const key of personalDash
       ? ['cliente', 'desde', 'hasta']
@@ -2689,13 +3147,87 @@ function renderDashboard() {
       go(`${basePath}?tab=clientes`, { replace: true, animate: false });
       return;
     }
-    go(!personalDash && tabSel === 'ejecutivos' ? `${basePath}?tab=ejecutivos` : basePath, {
-      replace: true,
-      animate: false,
-    });
+    if (!personalDash && (tabSel === 'ejecutivos' || tabSel === 'bitacora')) {
+      go(`${basePath}?tab=${tabSel}`, { replace: true, animate: false });
+      return;
+    }
+    go(basePath, { replace: true, animate: false });
   });
 
-  if (tabSel === 'ejecutivos') return;
+  document.getElementById('dash-export')?.addEventListener('click', async () => {
+    const btn = document.getElementById('dash-export');
+    const prev = btn?.textContent || 'Descargar Excel';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Armando Excel…';
+    }
+    try {
+      const visitasExcel = visitasLista.map((s) => {
+        const km = kmContable(s);
+        return {
+          Ejecutivo: nombreEjec(s.vendedorId, s.vendedorNombre),
+          Pais: userById.get(s.vendedorId)?.pais || '',
+          Cliente: s.cliente_registro_salida || '',
+          Contacto: s.contacto_registro_salida || '',
+          Telefono: s.telefono_registro_salida || '',
+          Fecha: dashboardDayKey(s.fecha_registro_salida || s.createdAt),
+          Hora: s.hora_registro_salida || '',
+          Estado: s.estado === 'visitada' ? 'Visitada' : s.estado === 'anulada' ? 'Anulada' : 'Pendiente',
+          FechaReporte: dashboardDayKey(s.fecha_reporte_real || s.visitedAt),
+          HoraReporte: horaDeIso(s.visitedAt),
+          Tipo: s.tipo_visita || s.tipo_registro_salida || '',
+          Objetivo: s.objetivo_registro_salida || '',
+          Km: km != null ? km : '',
+          Gps: km != null ? 'GPS' : 'Sin GPS',
+          Foto: s.tiene_evidencia ? 'Sí' : 'No',
+          Informe: s.informe_visitas || '',
+          Referencia: s.punto_referencia || '',
+        };
+      });
+      const citasExcel = citasConSalida.map(({ cita, salida }) => ({
+        Ejecutivo: nombreEjec(cita.vendedorId, cita.vendedorNombre),
+        Cliente: cita.clienteNombre || '',
+        Fecha: cita.fecha || '',
+        Hora: cita.hora || '',
+        EstadoCita: cita.estado || '',
+        Objetivo: cita.objetivo || '',
+        Resultado: resultadoCita(cita, salida).texto,
+        HoraSalida: salida?.hora_registro_salida || '',
+        EstadoSalida: salida ? (salida.estado === 'visitada' ? 'Visitada' : 'Pendiente') : '',
+      }));
+      const carteraExcel = (state.clients || [])
+        .filter((c) => c.activo !== false && teamIds.has(c.vendedorId))
+        .map((c) => ({
+          Ejecutivo: nombreEjec(c.vendedorId, c.vendedorNombre),
+          Codigo: c.codigo || '',
+          Cliente: c.nombre || '',
+          Tipo: c.tipo === 'prospecto' ? 'Prospecto' : 'Cliente',
+          Contacto: c.contacto || '',
+          Telefono: c.telefono || '',
+          Correo: c.correo_contacto || '',
+          Pais: c.pais || '',
+          Ubicacion: c.ubicacion || '',
+        }));
+      await exportarHojas(
+        [
+          { nombre: 'Visitas', filas: visitasExcel },
+          { nombre: 'Citas', filas: citasExcel },
+          { nombre: 'Cartera', filas: carteraExcel },
+        ],
+        `bitacora-${localIsoDay()}.xlsx`
+      );
+      showToast('Excel listo. Trae solo el equipo y el filtro que está viendo.');
+    } catch (err) {
+      showToast(err.message || 'No se pudo armar el Excel.', 'err');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prev;
+      }
+    }
+  });
+
+  if (tabSel === 'ejecutivos' || tabSel === 'bitacora') return;
   if (personalDash && tabSel === 'clientes' && !clienteSel) {
     // Sin cliente elegido aún: no dibujar gráficas vacías engañosas.
   }
@@ -4200,6 +4732,10 @@ function renderAdminUsuarios() {
             <span class="text-sm font-bold text-slate-800">Combustible activo (si el global está OFF)</span>
             ${iosSwitch('combustible_activo', true)}
           </div>
+          <div class="flex items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-4 py-3 sm:col-span-2">
+            <span class="text-sm font-bold text-slate-800">Este jefe ve El Salvador y Guatemala</span>
+            ${iosSwitch('ve_todos_paises', false)}
+          </div>
           <div id="user-options" class="contents"></div>
           <div class="sm:col-span-2 flex gap-2">
             <button class="inline-flex flex-1 items-center justify-center rounded-xl bg-red-600 px-5 py-3 text-sm font-black uppercase text-white hover:bg-red-700">Guardar usuario</button>
@@ -4282,6 +4818,7 @@ function renderAdminUsuarios() {
     formUser.rol.value = user?.rol || 'vendedor';
     formUser.activo.checked = user?.activo ?? true;
     formUser.combustible_activo.checked = user?.combustible_activo ?? true;
+    if (formUser.ve_todos_paises) formUser.ve_todos_paises.checked = Boolean(user?.ve_todos_paises);
     paintUserOptions(user);
     editor.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
@@ -4330,7 +4867,8 @@ function renderAdminUsuarios() {
     e.preventDefault();
     const fd = new FormData(formUser);
     const existing = getState().users.find((u) => u.id === fd.get('id'));
-    const password = String(fd.get('password') || '').trim() || existing?.password || 'cambiar123';
+    const typedPassword = String(fd.get('password') || '').trim();
+    const password = typedPassword || existing?.password || '';
 
     const picks = {};
     for (const key of ['tipos_salida', 'tipos_visita']) {
@@ -4356,6 +4894,7 @@ function renderAdminUsuarios() {
       rol: fd.get('rol'),
       combustible_activo: esLegacy ? false : fd.get('combustible_activo') === 'on',
       activo: fd.get('activo') === 'on',
+      ve_todos_paises: fd.get('rol') === 'jefe' && fd.get('ve_todos_paises') === 'on',
       transporte_default: String(fd.get('transporte_default') || '').trim(),
       pago_combustible_default: pagoAsignado,
       ...picks,

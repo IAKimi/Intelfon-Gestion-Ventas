@@ -75,6 +75,19 @@ export async function apiSendMake(body) {
   return request('/api/make', { method: 'POST', body });
 }
 
+export async function apiUploadEvidencia(salidaId, image) {
+  return request('/api/evidencias', { method: 'POST', body: { salidaId, image } });
+}
+
+export async function apiGetEvidenciaBlob(id) {
+  const headers = { Accept: 'image/*' };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`/api/evidencias/${encodeURIComponent(id)}`, { headers });
+  if (!res.ok) throw new Error('No se pudo abrir la fotografía.');
+  return res.blob();
+}
+
 /** Detecta si hay API de servidor (Coolify / docker). */
 export async function apiAvailable() {
   try {

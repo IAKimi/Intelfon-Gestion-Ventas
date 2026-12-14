@@ -52,6 +52,7 @@ const DEFAULT_STATE = {
   notifications: [],
   salidas: [],
   citas: [],
+  reintegros: [],
   users: [
     {
       id: 'admin-1',
@@ -115,6 +116,7 @@ function normalizeUser(u) {
     tipos_pago: Array.isArray(u.tipos_pago) ? u.tipos_pago : [],
     transporte_default: String(u.transporte_default || '').trim(),
     pago_combustible_default: String(u.pago_combustible_default || '').trim(),
+    ve_todos_paises: Boolean(u.ve_todos_paises),
   };
 }
 
@@ -272,6 +274,25 @@ export function distanceKm(lat1, lon1, lat2, lon2) {
   return Math.round(R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h)) * 100) / 100;
 }
 
+/** Un punto por IP o con margen de kilómetros no sirve para reintegro. */
+export function puntoEsGps(fuente, accuracy) {
+  if (fuente === 'ip') return false;
+  const a = Number(accuracy);
+  if (Number.isFinite(a) && a >= 5000) return false;
+  return true;
+}
+
+/** Km que sí se suman. Los de red (IP) o sin precisión quedan fuera. */
+export function kmContable(salida) {
+  if (!salida || salida.estado === 'anulada') return null;
+  const km = Number(salida.distancia_km);
+  if (!Number.isFinite(km)) return null;
+  if (salida.km_no_gps) return null;
+  if (!puntoEsGps(salida.gps_fuente_salida, salida.gps_accuracy_salida)) return null;
+  if (!puntoEsGps(salida.gps_fuente_visita, salida.gps_accuracy_visita)) return null;
+  return km;
+}
+
 export function isLegacyPago(user) {
   return String(user?.pago_combustible_default || '').trim() === LEGACY_PAGO_LABEL;
 }
@@ -295,6 +316,7 @@ function applyRemotePayload(payload, sessionOverride) {
     notifications: Array.isArray(payload.notifications) ? payload.notifications : [],
     salidas: Array.isArray(payload.salidas) ? payload.salidas : [],
     citas: Array.isArray(payload.citas) ? payload.citas : [],
+    reintegros: Array.isArray(payload.reintegros) ? payload.reintegros : [],
     users: (payload.users || []).map(normalizeUser),
     session: sessionOverride || payload.session || null,
   };
@@ -328,6 +350,7 @@ function loadLocal() {
       notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
       salidas: Array.isArray(parsed.salidas) ? parsed.salidas : [],
       citas: Array.isArray(parsed.citas) ? parsed.citas : [],
+      reintegros: Array.isArray(parsed.reintegros) ? parsed.reintegros : [],
       correo_ventas: parsed.correo_ventas || DEFAULT_STATE.correo_ventas,
       catalogoClientesActivo: Boolean(parsed.catalogoClientesActivo),
       webhookUrl: String(parsed.webhookUrl || '').trim() || DEFAULT_WEBHOOK_URL,
@@ -372,8 +395,12 @@ async function runRemoteSync() {
       clientRequests: state.clientRequests,
       contactChanges: state.contactChanges || [],
       notifications: state.notifications,
-      salidas: state.salidas,
+      salidas: (state.salidas || []).map((s) => {
+        const { evidenciaData, ...rest } = s || {};
+        return rest;
+      }),
       citas: state.citas || [],
+      reintegros: state.reintegros || [],
       users: state.users,
     });
     // Si hubo cambios durante el envío, no pisarlos con la respuesta.
@@ -674,16 +701,40 @@ export function createProspect(
   return { state: getState(), prospect, reused: false, conflict: null };
 }
 
+function sortCampo(list) {
+  return list.slice().sort((a, b) => {
+    const pa = a.pais || 'ZZ';
+    const pb = b.pais || 'ZZ';
+    if (pa !== pb) return pa.localeCompare(pb);
+    const ra = a.rol === 'sac' ? 1 : 0;
+    const rb = b.rol === 'sac' ? 1 : 0;
+    if (ra !== rb) return ra - rb;
+    return String(a.nombre || '').localeCompare(String(b.nombre || ''));
+  });
+}
+
 export function getEjecutivos() {
-  return getState()
-    .users.filter((u) => u.rol === 'vendedor' && u.activo !== false)
-    .slice()
-    .sort((a, b) => {
-      const pa = a.pais || 'ZZ';
-      const pb = b.pais || 'ZZ';
-      if (pa !== pb) return pa.localeCompare(pb);
-      return String(a.nombre || '').localeCompare(String(b.nombre || ''));
-    });
+  return sortCampo(getState().users.filter((u) => u.rol === 'vendedor' && u.activo !== false));
+}
+
+/** Vendedores y servicio al cliente activos. */
+export function getCampoUsers() {
+  return sortCampo(
+    getState().users.filter((u) => (u.rol === 'vendedor' || u.rol === 'sac') && u.activo !== false)
+  );
+}
+
+/** El jefe ve a quien lo tiene como correo_jefe. Méndez (ve_todos_paises) no se recorta por país. */
+export function jefeVeMiembro(jefe, miembro) {
+  if (!jefe || !miembro) return false;
+  if (jefe.rol === 'admin') return true;
+  const correo = String(jefe.correo || '').trim().toLowerCase();
+  if (!correo) return false;
+  if (String(miembro.correo_jefe || '').trim().toLowerCase() !== correo) return false;
+  if (jefe.ve_todos_paises) return true;
+  const pais = String(jefe.pais || '').trim().toUpperCase();
+  if (!pais) return true;
+  return String(miembro.pais || '').trim().toUpperCase() === pais;
 }
 
 export function updateConfig({
@@ -1266,6 +1317,8 @@ export function createPendingSalida(data, seller) {
     latitud_registro_salidas: String(data.latitud_registro_salidas || ''),
     longitud_registro_salidas: String(data.longitud_registro_salidas || ''),
     gps_accuracy_salida: data.gps_accuracy_salida ?? null,
+    gps_fuente_salida: data.gps_fuente_salida || '',
+    citaId: data.citaId || data.cita_id || '',
   };
   state.salidas.unshift(salida);
   save(state);
@@ -1294,7 +1347,8 @@ export function markSalidaVisitada(id, extra = {}) {
   const idx = state.salidas.findIndex((s) => s.id === id);
   if (idx < 0) return getState();
   const prev = state.salidas[idx];
-  const km =
+  if (prev.estado === 'anulada') return getState();
+  const bruto =
     extra.distancia_km != null
       ? Number(extra.distancia_km)
       : distanceKm(
@@ -1303,6 +1357,10 @@ export function markSalidaVisitada(id, extra = {}) {
           extra.latitud_reporte_visitas,
           extra.longitud_reporte_visitas
         );
+  const fuenteVisita = extra.gps_fuente_visita || prev.gps_fuente_visita || '';
+  const confiable =
+    puntoEsGps(prev.gps_fuente_salida, prev.gps_accuracy_salida) &&
+    puntoEsGps(fuenteVisita, extra.gps_accuracy_visita);
   state.salidas[idx] = {
     ...prev,
     estado: 'visitada',
@@ -1313,24 +1371,117 @@ export function markSalidaVisitada(id, extra = {}) {
     latitud_reporte_visitas: extra.latitud_reporte_visitas || prev.latitud_reporte_visitas || '',
     longitud_reporte_visitas: extra.longitud_reporte_visitas || prev.longitud_reporte_visitas || '',
     gps_accuracy_visita: extra.gps_accuracy_visita ?? prev.gps_accuracy_visita ?? null,
-    distancia_km: Number.isFinite(km) ? km : null,
+    gps_fuente_visita: fuenteVisita,
+    distancia_km: confiable && Number.isFinite(bruto) ? bruto : null,
+    km_no_gps: !confiable,
     tipo_visita: extra.tipo_visita || prev.tipo_visita || '',
     informe_visitas: extra.informe_visitas || prev.informe_visitas || '',
     tiene_evidencia: Boolean(extra.tiene_evidencia ?? prev.tiene_evidencia),
+    evidenciaId: extra.evidenciaId || prev.evidenciaId || '',
+    evidenciaData: extra.evidenciaData || prev.evidenciaData || '',
   };
   save(state);
   return getState();
 }
 
-/** Vendedores cuyo correo_jefe es el del usuario (su equipo por país). */
+/** Equipo del jefe: vendedores y SAC. Admin ve a todos. Un jefe de un solo país no ve el otro. */
 export function getTeamVendedores(user) {
   if (!user) return [];
-  if (user.rol === 'admin') return getEjecutivos();
-  const jefe = String(user.correo || '').trim().toLowerCase();
-  if (!jefe) return [];
-  return getEjecutivos().filter(
-    (u) => String(u.correo_jefe || '').trim().toLowerCase() === jefe
-  );
+  const campo = getCampoUsers();
+  if (user.rol === 'admin') return campo;
+  return campo.filter((u) => jefeVeMiembro(user, u));
+}
+
+export function puedeTocarSalida(actor, salida) {
+  if (!actor || !salida) return false;
+  if (actor.rol === 'admin') return true;
+  if (salida.vendedorId === actor.id) return true;
+  return isJefe(actor) && getTeamVendedores(actor).some((u) => u.id === salida.vendedorId);
+}
+
+export function anularSalida(id, actor, motivo = '') {
+  const state = ensureMemory();
+  const idx = (state.salidas || []).findIndex((s) => s.id === id);
+  if (idx < 0) return { ok: false, error: 'No se encontró la salida.' };
+  const prev = state.salidas[idx];
+  if (prev.estado !== 'pendiente') return { ok: false, error: 'Solo se anula una salida pendiente.' };
+  if (!puedeTocarSalida(actor, prev)) return { ok: false, error: 'No puede anular esta salida.' };
+  state.salidas[idx] = {
+    ...prev,
+    estado: 'anulada',
+    anuladaAt: new Date().toISOString(),
+    anuladaPorId: actor.id,
+    anuladaPorNombre: actor.nombre || '',
+    motivo_anulacion: String(motivo || '').trim().slice(0, 300),
+  };
+  save(state);
+  return { ok: true, state: getState() };
+}
+
+export function corregirSalidaPendiente(id, patch, actor) {
+  const state = ensureMemory();
+  const idx = (state.salidas || []).findIndex((s) => s.id === id);
+  if (idx < 0) return { ok: false, error: 'No se encontró la salida.' };
+  const prev = state.salidas[idx];
+  if (prev.estado !== 'pendiente') return { ok: false, error: 'Solo se corrige una salida pendiente.' };
+  if (!puedeTocarSalida(actor, prev)) return { ok: false, error: 'No puede corregir esta salida.' };
+  const cliente = String(patch.cliente_registro_salida ?? prev.cliente_registro_salida).trim();
+  if (!cliente) return { ok: false, error: 'Indique el cliente.' };
+  state.salidas[idx] = {
+    ...prev,
+    cliente_registro_salida: cliente,
+    contacto_registro_salida: String(patch.contacto_registro_salida ?? prev.contacto_registro_salida).trim(),
+    telefono_registro_salida: String(patch.telefono_registro_salida ?? prev.telefono_registro_salida).trim(),
+    objetivo_registro_salida: String(patch.objetivo_registro_salida ?? prev.objetivo_registro_salida).trim(),
+    tipo_registro_salida: String(patch.tipo_registro_salida ?? prev.tipo_registro_salida).trim(),
+    hora_registro_salida: String(patch.hora_registro_salida ?? prev.hora_registro_salida).trim(),
+    corregidaAt: new Date().toISOString(),
+    corregidaPorId: actor.id,
+  };
+  save(state);
+  return { ok: true, state: getState() };
+}
+
+export function visitasParaReintegro(userId, desde, hasta) {
+  return (getState().salidas || [])
+    .filter((s) => {
+      if (s.vendedorId !== userId || s.estado !== 'visitada') return false;
+      const day = String(s.fecha_registro_salida || '').slice(0, 10);
+      if (desde && day < desde) return false;
+      if (hasta && day > hasta) return false;
+      return true;
+    })
+    .map((s) => ({
+      salidaId: s.id,
+      cliente: s.cliente_registro_salida || '',
+      fecha: String(s.fecha_registro_salida || '').slice(0, 10),
+      hora: s.hora_registro_salida || '',
+      tipo: s.tipo_visita || s.tipo_registro_salida || '',
+      km: kmContable(s),
+    }));
+}
+
+export function crearReintegro(user, { desde, hasta, observaciones }) {
+  const state = ensureMemory();
+  if (!Array.isArray(state.reintegros)) state.reintegros = [];
+  const visitas = visitasParaReintegro(user.id, desde, hasta);
+  const km = Math.round(visitas.reduce((sum, v) => sum + (v.km || 0), 0) * 100) / 100;
+  const rec = {
+    id: createId('rei'),
+    vendedorId: user.id,
+    vendedorNombre: user.nombre || '',
+    pais: user.pais || '',
+    desde: desde || '',
+    hasta: hasta || '',
+    observaciones: String(observaciones || '').trim(),
+    km,
+    visitas,
+    estado: 'registrado',
+    createdAt: new Date().toISOString(),
+  };
+  state.reintegros.unshift(rec);
+  save(state);
+  return { state: getState(), reintegro: rec };
 }
 
 /** El jefe (o admin) programa una cita a un vendedor de su equipo. */
