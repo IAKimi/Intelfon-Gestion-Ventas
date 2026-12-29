@@ -84,7 +84,7 @@ export const API_DOCS = [
     resumen: 'Estado que ve esa sesión: cartera, salidas, citas, reintegros y equipo, ya filtrados.',
     body: null,
     respuesta: 'El mismo objeto que usa la aplicación',
-    notas: 'Un jefe ve a su equipo (ventas y SAC) y solo su país, salvo que tenga ve_todos_paises. El administrador ve la compañía. La URL de Make y la clave de exportación solo viajan al administrador.',
+    notas: 'Un jefe ve a su equipo (ventas y SAC) y solo su país. Con ve_todos_paises ve las ventas y el SAC de El Salvador y Guatemala. El administrador ve la compañía. La URL de Make y la clave de exportación solo viajan al administrador.',
   },
   {
     grupo: 'Consulta',

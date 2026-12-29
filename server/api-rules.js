@@ -104,15 +104,22 @@ export function paisDe(value) {
   return pais === 'GT' || pais === 'SV' ? pais : '';
 }
 
+export function esCampo(user) {
+  return user?.rol === 'vendedor' || user?.rol === 'sac';
+}
+
 export function teamIdsOf(user, allUsers) {
   const correo = String(user?.correo || '').trim().toLowerCase();
-  if (!correo) return new Set();
+  const todos = Boolean(user?.ve_todos_paises);
+  if (!correo && !todos) return new Set();
   const pais = paisDe(user?.pais);
   return new Set(
     (allUsers || [])
-      .filter((u) => String(u.correo_jefe || '').trim().toLowerCase() === correo)
       .filter((u) => {
-        if (user?.ve_todos_paises) return true;
+        const deSuEquipo = Boolean(correo) && String(u.correo_jefe || '').trim().toLowerCase() === correo;
+        // ve_todos_paises: ve ventas y SAC de El Salvador y Guatemala, aunque reporten a otro jefe.
+        if (!deSuEquipo && !(todos && esCampo(u))) return false;
+        if (todos) return true;
         if (!pais) return true;
         return paisDe(u.pais) === pais;
       })

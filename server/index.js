@@ -1,5 +1,6 @@
 import express from 'express';
 import { mountApiV1 } from './api-v1.js';
+import { teamIdsOf } from './api-rules.js';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -685,22 +686,6 @@ function mergeSellerNotifications(currentNotes, submitted, userId, teamIds = new
     if (n?.id && !known.has(n.id) && teamIds.has(n.userId)) merged.unshift(n);
   }
   return merged;
-}
-
-function teamIdsOf(user, allUsers) {
-  const correo = String(user?.correo || '').trim().toLowerCase();
-  if (!correo) return new Set();
-  const pais = String(user?.pais || '').trim().toUpperCase();
-  return new Set(
-    (allUsers || [])
-      .filter((u) => String(u.correo_jefe || '').trim().toLowerCase() === correo)
-      .filter((u) => {
-        if (user?.ve_todos_paises) return true;
-        if (!pais) return true;
-        return String(u.pais || '').trim().toUpperCase() === pais;
-      })
-      .map((u) => u.id)
-  );
 }
 
 /** Citas: vendedor/SAC crea las suyas; jefe crea para su equipo; dueño puede editar/reprogramar. */

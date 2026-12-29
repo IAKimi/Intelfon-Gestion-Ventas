@@ -724,14 +724,15 @@ export function getCampoUsers() {
   );
 }
 
-/** El jefe ve a quien lo tiene como correo_jefe. Méndez (ve_todos_paises) no se recorta por país. */
+/** El jefe ve a quien lo tiene como correo_jefe. Con ve_todos_paises ve ventas y SAC de ambos países. */
 export function jefeVeMiembro(jefe, miembro) {
   if (!jefe || !miembro) return false;
   if (jefe.rol === 'admin') return true;
+  const campo = miembro.rol === 'vendedor' || miembro.rol === 'sac';
+  if (jefe.ve_todos_paises && campo) return true;
   const correo = String(jefe.correo || '').trim().toLowerCase();
   if (!correo) return false;
   if (String(miembro.correo_jefe || '').trim().toLowerCase() !== correo) return false;
-  if (jefe.ve_todos_paises) return true;
   const pais = String(jefe.pais || '').trim().toUpperCase();
   if (!pais) return true;
   return String(miembro.pais || '').trim().toUpperCase() === pais;

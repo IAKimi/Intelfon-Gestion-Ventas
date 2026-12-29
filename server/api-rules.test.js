@@ -53,11 +53,12 @@ test('Méndez ve ambos países y el jefe de El Salvador solo el suyo', () => {
     { id: 'sv', correo_jefe: 'jefe.sv@red.com', pais: 'SV', rol: 'vendedor' },
     { id: 'gt', correo_jefe: 'jefe.sv@red.com', pais: 'GT', rol: 'sac' },
     { id: 'otro', correo_jefe: 'otro@red.com', pais: 'SV', rol: 'vendedor' },
+    { id: 'jefe-sv', correo: 'jefe.sv@red.com', pais: 'SV', rol: 'jefe', correo_jefe: '' },
   ];
   const sv = teamIdsOf({ correo: 'jefe.sv@red.com', pais: 'SV', ve_todos_paises: false }, users);
   assert.deepEqual([...sv], ['sv']);
-  const ambos = teamIdsOf({ correo: 'jefe.sv@red.com', pais: 'GT', ve_todos_paises: true }, users);
-  assert.deepEqual([...ambos].sort(), ['gt', 'sv']);
+  const ambos = teamIdsOf({ correo: 'mendez@red.com.sv', pais: 'GT', ve_todos_paises: true }, users);
+  assert.deepEqual([...ambos].sort(), ['gt', 'otro', 'sv']);
 });
 
 test('Legacy Intelfon no genera reintegro aunque el combustible global esté activo', () => {
