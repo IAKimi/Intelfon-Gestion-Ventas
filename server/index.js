@@ -1,4 +1,5 @@
 import express from 'express';
+import { mountApiV1 } from './api-v1.js';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1139,6 +1140,17 @@ app.get('/api/export/resumen', requireExportKey, async (_req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+mountApiV1(app, {
+  pool,
+  bcrypt,
+  getAppPayload,
+  publicUser,
+  findUserByLogin,
+  DEFAULT_WEBHOOK_URL,
+  parseImageDataUrl,
+  sessionTtlMs: SESSION_TTL_MS,
 });
 
 const distPath = path.join(__dirname, '..', 'dist');

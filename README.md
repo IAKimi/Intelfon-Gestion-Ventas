@@ -29,6 +29,12 @@ Abrir la URL que indique Vite (por defecto `http://localhost:5173`).
 
 Los jefes también se detectan si su correo aparece como `correo_jefe` de otros vendedores (`es_jefe`).
 
+## API de operación
+
+Todo lo que se hace en la plataforma también se hace por HTTP bajo `/api/v1`. La sesión es `Authorization: Bearer`. El listado vivo está en `GET /api/v1` y el contrato en `GET /api/v1/openapi.json`.
+
+La alta de un cliente de cartera sigue siendo solo de administración hasta que exista SAN. Cobro es un tipo de visita, sin monto y sin cuota. La foto de la visita se guarda en la plataforma. Los kilómetros tomados por IP no entran al reintegro.
+
 ## API de lectura (export)
 
 Pensada para dashboards externos (p. ej. Power BI / scripts). Solo lectura. Autenticación por API key.
